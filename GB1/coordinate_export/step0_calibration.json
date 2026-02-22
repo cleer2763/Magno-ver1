@@ -1,0 +1,45 @@
+{
+  "step": 0,
+  "name": "Calibration 로드 + 검증",
+  "algorithm": "JSON 파싱 + 필수 필드 검증 + 스케일 불일치 진단",
+  "source_file": "digeut_1F_calibration.json",
+  "calibration": {
+    "origin_px_x": 1940,
+    "origin_px_y": 2302,
+    "mm_per_pixel_x": 8.9399,
+    "mm_per_pixel_y": 8.2754,
+    "structural_dimensions": {
+      "width_mm": 18300.0,
+      "height_mm": 11900.0
+    },
+    "scale_discrepancy_percent": 7.72,
+    "grid_x_mm": [
+      0.0,
+      6000.0,
+      8400.0,
+      14100.0,
+      18300.0
+    ],
+    "grid_y_mm": [
+      0.0,
+      2000.0,
+      5600.0,
+      10400.0,
+      11900.0
+    ]
+  },
+  "scale_analysis": {
+    "avg_mm_per_pixel": 8.6076,
+    "1px_equals_mm": 8.61,
+    "1m_equals_px": 116.2,
+    "scale_ratio_approx": "1:9"
+  },
+  "validation": {
+    "origin_valid": true,
+    "scale_valid": true,
+    "scale_discrepancy_percent": 7.72,
+    "scale_discrepancy_ok": false,
+    "has_structural_dimensions": true,
+    "has_grid_data": true
+  }
+}

@@ -1,0 +1,746 @@
+# GB1 Pipeline: Raster-to-Vector Wall Extraction Algorithm
+# 래스터 벽체 세그멘테이션 마스크 → 벡터 좌표 변환 파이프라인
+
+---
+
+## 1. 개요
+
+GB1 파이프라인은 건축 도면의 래스터 세그멘테이션 마스크(바이너리 벽체 이미지)를
+밀리미터 단위의 벡터 좌표(선분 집합)로 변환하는 시스템이다.
+
+전체 흐름:
+  [입력] 바이너리 벽체 마스크 (PNG, 흰=벽, 검=배경)
+    → Stage 1: 벽체 중심선 추출 (7단계 영상처리)
+    → Stage 2: 골격 벡터화 (그래프 추출 + 직선 단순화 + 정규화)
+    → Stage 3+4: 좌표 변환 + 최적화 (11단계 후처리)
+  [출력] MasterJson (mm 좌표 벽체 선분, BIM 연동용)
+
+보조 모듈:
+  [Optional] Boundary Inference: DeepLabV3+ 멀티태스크 모델로 개선된 벽체 마스크 생성
+
+---
+
+## 2. 사용 알고리즘 목록
+
+### 2.1 확립된(Named) 알고리즘
+
+  (1) Connected Components Analysis (연결 요소 분석)
+      - 8-connectivity 기반
+      - 용도: 소형 노이즈 요소 제거, 교차점 클러스터링
+      - 구현: cv2.connectedComponentsWithStats()
+
+  (2) Euclidean Distance Transform (유클리드 거리 변환)
+      - L2 노름, 5x5 마스크
+      - 용도: 벽 두께 측정, 얇은 노이즈 필터링
+      - 구현: cv2.distanceTransform(DIST_L2, maskSize=5)
+
+  (3) Mathematical Morphology (수학적 형태학)
+      - Closing (팽창→침식): 벽 갭 연결
+      - Opening (침식→팽창): 인접 벽 분리
+      - Dilation / Erosion: 영역 확장/축소
+      - 구조 요소: 타원(MORPH_ELLIPSE), 사각(MORPH_RECT)
+      - 구현: cv2.morphologyEx(), cv2.dilate(), cv2.erode()
+
+  (4) Contour Hierarchy Analysis (컨투어 계층 분석)
+      - 참고문헌: Suzuki & Abe (1985)
+      - 2단계 계층(RETR_CCOMP)으로 외곽/내부 구멍 구분
+      - 용도: 벽 내부 공극 채우기
+      - 구현: cv2.findContours(RETR_CCOMP)
+
+  (5) Zhang-Suen Thinning (장-쑨 세선화)
+      - 참고문헌: Zhang & Suen (1984)
+      - 병렬 반복 세선화 알고리즘
+      - 용도: 다중 픽셀 벽 → 1px 중심선 골격
+      - 구현: cv2.ximgproc.thinning(THINNING_ZHANGSUEN)
+      - 폴백: skimage.morphology.skeletonize()
+
+  (6) Ramer-Douglas-Peucker Algorithm (DP 알고리즘)
+      - 참고문헌: Ramer (1972), Douglas & Peucker (1973)
+      - 폴리라인 단순화 (최대 편차 제약)
+      - 용도: 픽셀 경로 → 직선 선분 근사
+      - 구현: cv2.approxPolyDP()
+
+  (7) LSD (Line Segment Detector)
+      - 참고문헌: Grompone von Gioi et al. (2010)
+      - 그래디언트 기반 직선 세그먼트 검출기
+      - 용도: 골격에서 긴 직선벽 정밀 검출
+      - 구현: cv2.createLineSegmentDetector(LSD_REFINE_STD)
+
+  (8) BFS (Breadth-First Search, 너비 우선 탐색)
+      - 그래프 탐색 알고리즘
+      - 용도: 끝점→교차점 가지 추적 (가지치기)
+      - 구현: 직접 구현
+
+  (9) DeepLabV3+ (딥러닝 세그멘테이션)
+      - 참고문헌: Chen et al. (2018)
+      - Encoder-Decoder + Atrous Spatial Pyramid Pooling
+      - 백본: ResNet-101
+      - 멀티태스크 헤드: Segmentation + Edge + Distance
+      - 용도: 벽체 세그멘테이션 마스크 생성 (Optional)
+
+### 2.2 자체 설계 기법
+
+  (1) 적응적 컴포넌트 필터 (Adaptive Component Filter)
+      - 전체 흰색 픽셀 비율 기반 동적 임계값 산출
+      - 고정 면적이 아닌 이미지 특성에 적응
+
+  (2) 거리 변환 기반 코어-팽창 필터 (Core-Dilation Filter)
+      - 거리 변환으로 코어 추출 → 팽창으로 복원 → 원본 마스킹
+      - 벽 두께에 적응적으로 노이즈 제거
+
+  (3) 토폴로지 인식 가지치기 (Topology-Aware Pruning)
+      - BFS로 끝점→교차점 경로 추적
+      - 가지 길이 기반 선택적 제거 (짧은 가지만 제거)
+
+  (4) 교차점 국소 재세선화 (Junction Local Re-thinning)
+      - 교차점 주변만 팽창 → 재세선화
+      - 원거리 가지에 영향 없이 교차점 아티팩트 정리
+
+  (5) DP+LSD 하이브리드 병합 (Hybrid Merge)
+      - LSD가 커버하는 DP 선분 제거, 나머지 DP 보존
+      - 긴 직선(LSD 강점) + 곡선/짧은 구간(DP 강점) 결합
+
+  (6) Canonical Key Hashing (정규 키 해싱)
+      - 방향 정규화 + 양자화로 중복 선분 해싱
+      - A→B와 B→A를 동일 키로 인식
+
+  (7) 1D 인터벌 병합 (1D Interval Merging)
+      - 축 그룹화 → Sweep Line 방식 겹침/갭 병합
+      - 공선(collinear) 선분 통합
+
+  (8) 벽체 끝점 연결 (Wall Endpoint Connection)
+      - 4단계: 직선화 → T-junction → L-junction → 공선 갭 연결
+      - BIM 호환을 위한 벽체 연결성 확보
+
+---
+
+## 3. Stage 1: 벽체 중심선 추출
+
+입력: 바이너리 벽체 마스크 PNG (4960 x 3488, 흰=255 벽, 검=0 배경)
+출력: 1px 중심선 골격 PNG
+
+### Step 0: 적응적 소형 연결 요소 제거
+
+  목적: 이미지 내 노이즈성 작은 흰색 덩어리를 제거한다.
+
+  알고리즘:
+    1) 전체 흰색 픽셀 수 집계
+    2) 적응 임계값 = max(전체 흰색 x 0.001, 200px)
+    3) 8-연결 연결 요소 분석 (cv2.connectedComponentsWithStats)
+    4) 면적 >= 임계값인 요소만 보존, 나머지 제거
+
+  파라미터:
+    - MIN_COMPONENT_RATIO = 0.001 (전체 대비 0.1%)
+    - MIN_COMPONENT_AREA_FLOOR = 200 px (최소 보장 면적)
+
+  설계 근거:
+    고정 면적 임계값은 해상도에 따라 과소/과대 필터링 위험이 있다.
+    전체 흰색 비율에 비례하는 적응 임계값으로 이를 해결한다.
+
+
+### Step 1: 거리 변환 노이즈 필터
+
+  목적: 벽 두께가 너무 얇은 노이즈 픽셀을 제거하되, 두꺼운 벽은 보존한다.
+
+  알고리즘:
+    1) 유클리드 거리 변환 (cv2.distanceTransform)
+       - 각 흰색 픽셀 → 가장 가까운 검은 픽셀까지의 거리
+       - 벽 중심일수록 값이 큼 (값 ≈ 벽 반두께)
+    2) 코어 마스크: 거리 >= 3px인 픽셀만 보존
+       - 반두께 3px 미만인 얇은 노이즈 탈락
+    3) 코어 팽창: 7x7 타원 커널로 원래 벽 두께까지 복원
+    4) 원본 AND 팽창코어: 팽창 영역 내의 원본 픽셀만 유지
+
+  파라미터:
+    - MIN_WALL_HALF_THICKNESS = 3 px
+
+  설계 근거:
+    단순 면적 필터로는 긴 얇은 선(노이즈)을 제거할 수 없다.
+    거리 변환은 "두께" 정보를 제공하므로 얇은 노이즈만 선별 제거 가능하다.
+    코어→팽창→마스킹 3단계로 두꺼운 벽의 엣지 픽셀을 보존한다.
+
+
+### Step 2: 모폴로지 닫힘 + 열림
+
+  목적: 벽의 끊어진 갭을 메우고(닫힘), 인접 벽을 분리(열림)한다.
+
+  알고리즘:
+    1) Morphological Closing (팽창 → 침식)
+       - 5x5 사각 커널
+       - 팽창으로 작은 갭 메움 → 침식으로 원래 크기 복원
+    2) Morphological Opening (침식 → 팽창)
+       - 3x3 사각 커널
+       - 침식으로 얇은 연결부 끊음 → 팽창으로 복원
+
+  파라미터:
+    - CLOSING_KERNEL_SIZE = 5
+    - OPENING_KERNEL_SIZE = 3
+
+  설계 근거:
+    Close만 적용하면 인접 벽이 합쳐질 수 있다.
+    Close(5x5) 후 Open(3x3)을 적용하면 갭 연결과 벽 분리를
+    동시에 달성한다. Close 커널이 Open보다 큰 이유는 갭 연결은
+    적극적으로, 분리는 보수적으로 수행하기 위함이다.
+
+
+### Step 3: 컨투어 계층 기반 공극 채우기
+
+  목적: 벽 내부의 작은 구멍(공극)을 메운다.
+
+  알고리즘:
+    1) 컨투어 + 2단계 계층 추출 (cv2.findContours, RETR_CCOMP)
+       - 외곽 컨투어 = 부모, 내부 구멍 = 자식
+    2) 자식 컨투어(parent >= 0) 중 면적 <= 200px인 것을 채움
+       - cv2.drawContours(thickness=-1)로 흰색으로 채우기
+
+  파라미터:
+    - MAX_VOID_AREA = 200 px
+
+  설계 근거:
+    단순 flood fill은 모든 내부 영역을 메운다.
+    컨투어 계층으로 "외곽"과 "구멍"을 구분하여 작은 구멍만
+    선택적으로 채우고, 큰 빈 공간(방 내부)은 보존한다.
+
+
+### Step 4: Zhang-Suen 골격화
+
+  목적: 다중 픽셀 두께의 벽을 1px 중심선으로 세선화한다.
+
+  알고리즘:
+    1) Zhang-Suen 병렬 세선화 (cv2.ximgproc.thinning)
+       - 반복적으로 엣지 픽셀을 제거
+       - 연결성(topology)을 유지하면서 1px까지 축소
+    2) 폴백: skimage.morphology.skeletonize()
+    3) 최종 이진화: threshold(127) → 0/255 보장
+
+  설계 근거:
+    Zhang-Suen은 병렬 처리가 가능한 세선화 알고리즘으로,
+    위상적 연결성을 보장하면서도 속도가 빠르다.
+    opencv-contrib-python이 없는 환경을 위해 skimage 폴백을 제공한다.
+
+
+### Step 5: 토폴로지 인식 가지치기
+
+  목적: 골격의 짧은 가지(spur)를 제거하되, 긴 가지(실제 벽 끝)는 보존한다.
+
+  알고리즘:
+    1) 3x3 커널(중앙=0)로 각 골격 픽셀의 이웃 수 계산
+       - 이웃 수 1 = 끝점(endpoint)
+       - 이웃 수 >= 3 = 교차점(junction)
+    2) 반복 루프 (최대 5회):
+       a) 모든 끝점 탐색
+       b) 각 끝점에서 BFS로 교차점까지 추적
+       c) 경로 길이 <= 20px → 경로 삭제 (짧은 가지 = 노이즈)
+       c) 경로 길이 > 20px → 보존 (실제 벽 끝)
+       d) 삭제된 것이 없으면 루프 종료
+
+  파라미터:
+    - MAX_SPUR_LENGTH = 20 px
+
+  설계 근거:
+    단순 끝점 제거는 실제 벽 끝도 지운다.
+    BFS로 끝점→교차점 경로를 추적하여 가지 길이를 측정하고,
+    짧은 가지만 선택적으로 제거한다. 반복 실행으로 연쇄적
+    가지(가지 위의 가지)도 처리한다.
+
+
+### Step 6: 교차점 정리
+
+  목적: T/L 교차점 부근의 2~3px 두꺼운 아티팩트를 1px로 정리한다.
+
+  알고리즘:
+    1) 교차점 검출: 이웃 수 >= 3인 골격 픽셀
+    2) 교차점 마스크 생성 → 7x7 타원 커널로 팽창 (반경 3px)
+    3) 해당 영역의 골격만 추출
+    4) 3x3 타원 커널로 팽창 (원래 벽 두께 복원)
+    5) Zhang-Suen 재세선화 (깨끗한 1px 교차점 생성)
+    6) 원본에서 교차점 영역 삭제 → 정리된 교차점으로 대체
+
+  파라미터:
+    - JUNCTION_REFINE_RADIUS = 3 px
+
+  설계 근거:
+    세선화 알고리즘은 교차점에서 2~3px 두꺼운 아티팩트를
+    남기는 경향이 있다. 교차점 주변만 국소적으로 팽창→재세선화
+    하여 원거리 가지에 영향 없이 교차점만 정리한다.
+
+
+---
+
+## 4. Stage 2: 골격 벡터화
+
+입력: 1px 중심선 골격 PNG
+출력: line_segments.json [{id, x1, y1, x2, y2, length_px, angle_deg, orientation}]
+
+### Stage 2-0: 그래프 추출 (5 서브스텝)
+
+  목적: 1px 골격 이미지를 그래프(노드 + 엣지)로 변환한다.
+
+  Sub-step 1: 픽셀 분류
+    - 3x3 커널로 8-이웃 수 계산
+    - 이웃 1개 = 끝점, 이웃 >= 3개 = 교차점, 이웃 2개 = 체인
+
+  Sub-step 2: 교차점 클러스터링
+    - 교차점 픽셀을 5x5 커널로 팽창
+    - 팽창 영역과 골격의 교차 → 8-연결 연결 요소 분석
+    - 인접 교차점 픽셀을 하나의 노드로 통합
+    - 노드 중심 = 클러스터 멤버의 평균 좌표
+    - 파라미터: JUNCTION_CLUSTER_RADIUS = 2 px
+
+  Sub-step 3: 노드 맵 구축
+    - 2D 배열에 각 픽셀의 소속 노드 ID 기록 (-1 = 미소속)
+    - 교차점 클러스터 → 'junction' 노드
+    - 끝점(클러스터에 미포함) → 'endpoint' 노드
+
+  Sub-step 4: 엣지 추적
+    - 각 노드에서 8-이웃 방향으로 체인 픽셀을 따라가며 추적
+    - 다른 노드를 만나면 → 엣지 완성 (start_node, end_node, 경로)
+    - visited 배열로 재방문 방지
+    - 중복 제거: (min(start,end), max(start,end), length) 해싱
+
+  Sub-step 5: 고립 루프 검출
+    - 엣지 추적 후 미방문 골격 픽셀 탐색
+    - 연결 요소 분석으로 독립 루프(닫힌 벽) 추출
+
+
+### Stage 2-1: DP + LSD 하이브리드 단순화
+
+  목적: 엣지의 픽셀 경로를 직선 선분으로 단순화한다.
+
+  알고리즘:
+    1) Douglas-Peucker 단순화
+       - 각 엣지의 픽셀 경로를 (x,y) 포인트 배열로 변환
+       - cv2.approxPolyDP(epsilon=2.0, closed=False) 적용
+       - 원래 경로에서 최대 편차 2.0px 이내로 꺾은점 최소화
+       - 꺾은점 사이를 직선으로 연결 → 선분 목록 생성
+
+    2) LSD 직선 검출
+       - cv2.createLineSegmentDetector(LSD_REFINE_STD)
+       - 골격 이미지에서 직접 직선 세그먼트 검출
+       - 길이 >= 30px인 선분만 유지
+
+    3) DP/LSD 병합
+       - 각 DP 선분 중점에서 LSD 선분까지의 수직 거리 계산
+       - 거리 <= 5px이면 → LSD가 커버하는 DP 선분 제거
+       - 결과 = 모든 LSD 선분 + 미커버 DP 선분
+
+  파라미터:
+    - DP_EPSILON = 2.0 px
+    - LSD_MIN_LENGTH = 30.0 px
+    - USE_LSD_HYBRID = True
+
+  설계 근거:
+    LSD는 긴 직선을 정밀하게 검출하지만 짧은/곡선 구간은 놓친다.
+    DP는 모든 구간을 처리하지만 긴 직선에서 미세 편차가 발생한다.
+    LSD 우선 + DP 보완으로 양쪽 장점을 결합한다.
+
+
+### Stage 2-2: 라인 정규화 (6 서브스텝)
+
+  목적: 벡터화된 선분을 건축 도면에 적합한 형태로 정규화한다.
+
+  Sub-step 1: H/V 스냅
+    - 각 선분의 각도 계산 (0~180도)
+    - 각도 <= 3도 또는 >= 177도 → H: y1 = y2 = avg(y1, y2)
+    - |각도 - 90도| <= 3도 → V: x1 = x2 = avg(x1, x2)
+    - 나머지 → D(대각선): 그대로 유지
+    - 파라미터: HV_SNAP_ANGLE_DEG = 3.0
+
+  Sub-step 2: 교차점 대각선 제거
+    - 방향 == D 이고 길이 < 15px인 선분 제거
+    - 교차점에서 H→V 전환 시 생기는 계단 아티팩트 제거
+    - 파라미터: JUNCTION_DIAG_MAX_LENGTH = 15.0 px
+
+  Sub-step 3: 공선 병합
+    - H 선분: y좌표 기준 그룹화 (허용 오차 2px)
+      → 같은 그룹 내에서 x범위 정렬 → 겹침/갭(<=15px) 병합
+    - V 선분: x좌표 기준 그룹화 → y범위 병합 (동일 로직)
+    - D 선분: 각도 기준 그룹화 (5도 이내) → 근접 선분 병합
+    - 파라미터: COLLINEAR_DIST_TOL = 2.0 px, COLLINEAR_GAP_TOL = 15.0 px
+
+  Sub-step 4: 미세 선분 제거
+    - 길이 < 5px인 선분 제거
+    - 파라미터: MIN_SEGMENT_LENGTH = 5.0 px
+
+  Sub-step 5: T-교차점 연장
+    - H 선분 끝점 근처에 V 선분이 있으면 (갭 <= 10px):
+      H의 끝점 x를 V의 x로 이동 (H를 V까지 연장)
+    - V→H도 동일 대칭 로직
+    - 파라미터: T_JUNCTION_GAP_TOL = 10.0 px
+
+  Sub-step 6: 끝점 스냅
+    - 모든 선분의 끝점 수집
+    - 거리 <= 5px인 끝점을 탐욕적 클러스터링
+    - 클러스터 중심(평균 좌표)으로 끝점 교체
+    - 길이 0이 된 선분 제거
+    - 파라미터: ENDPOINT_SNAP_DIST = 5.0 px
+
+
+---
+
+## 5. Stage 3+4: 좌표 변환 + 최적화
+
+입력: line_segments.json (px 좌표) + 캘리브레이션 데이터
+출력: magno_level_data.json (MasterJson v3.0, mm 좌표)
+
+### 캘리브레이션 (3가지 모드)
+
+  MAP 모드 (권장):
+    - calibration_map.json으로 이미지별 캘리브레이션 매핑
+    - 등록된 이미지 → 수동 캘리브레이션 적용
+    - 미등록 이미지 → 자동 캘리브레이션 생성
+
+  AUTO 모드:
+    - 전체 이미지에 자동 캘리브레이션 적용
+    - 바운딩 박스 기반 원점 + 기본 스케일(8.6 mm/px)
+    - 그리드 라인 자동 감지 (1D 클러스터링)
+
+  SINGLE 모드:
+    - 단일 calibration.json을 전체 이미지에 동일 적용
+
+
+### Step 0: Calibration 로드/생성
+
+  수동 캘리브레이션:
+    - calibration.json에서 origin_px, scale 추출
+    - X/Y 스케일 불일치 > 5% 시 경고
+
+  자동 캘리브레이션:
+    1) 모든 선분 끝점의 바운딩 박스 계산
+    2) 원점 = (x_min, y_max) — 좌하단 (Y축 반전 고려)
+    3) 스케일 = 8.6 mm/px (기본값)
+    4) 구조 치수 = 바운딩 박스 × 스케일
+    5) 그리드 자동 감지:
+       - H 선분 y좌표 수집 → mm 변환 → 200mm 허용 오차로 1D 클러스터링
+       - V 선분 x좌표 수집 → mm 변환 → 200mm 허용 오차로 1D 클러스터링
+       - 최소 클러스터 크기 = max(3, 전체 선분 수 x 2%)
+       - 각 클러스터 중심값 = 그리드 라인 좌표
+    6) 그리드 경계 보완: 0과 최대값이 없으면 추가
+
+  파라미터:
+    - DEFAULT_SCALE_MM_PER_PX = 8.6
+    - AUTO_GRID_CLUSTER_TOL_MM = 200
+
+
+### Step 1: 원본 통계 분석 (px)
+
+  - H/V/D 방향별 개수 집계
+  - 길이 분포: min, max, mean, median, p25, p75
+  - 히스토그램 (빈: 0-10-20-50-100-200-500-1000-5000 px)
+  - 바운딩 박스, 방향 비율
+
+
+### Step 2: 픽셀 → mm 변환 (Raw)
+
+  변환 공식:
+    mm_x = (pixel_x - origin_x) x scale_x
+    mm_y = (origin_y - pixel_y) x scale_y   [Y축 반전]
+
+  - Y축 반전: 이미지(좌상단 원점, y하향) → 건축(좌하단 원점, y상향)
+  - 소수점 2자리 유지 (raw float)
+
+
+### Step 3: mm 반올림/양자화
+
+  양자화 공식:
+    rounded_mm = round(raw_mm / unit) x unit
+
+  - unit = 1 → 정수 mm
+  - unit = 10 → 10mm 단위
+  - 드리프트(반올림 전후 거리) 통계 기록
+
+  파라미터:
+    - DEFAULT_ROUND_TO = 1 mm
+
+
+### Step 4: 중복 제거 (Canonical Key Hashing)
+
+  알고리즘:
+    1) 정규 키 생성:
+       - 좌표를 2mm 단위로 양자화
+       - 방향 정규화: (x1,y1)>(x2,y2)이면 교환 → A→B = B→A
+    2) 키로 그룹화 → 각 그룹의 첫 번째만 보존
+
+  파라미터:
+    - DEDUP_TOL_MM = 2
+
+  설계 근거:
+    벡터화 과정에서 같은 벽이 미세하게 다른 좌표로 중복 검출될 수 있다.
+    방향 정규화 + 양자화 해싱으로 이를 효율적으로 제거한다.
+
+
+### Step 5: 대각선 아티팩트 필터 (2단계)
+
+  Stage A: 짧은 대각선 제거
+    - 방향 == D 이고 길이 < 300mm → 제거
+    - H/V 선분은 무조건 통과
+    - 근거: 건축 도면에서 벽은 대부분 H/V.
+      짧은 대각선은 래스터→벡터 변환의 계단 아티팩트.
+
+  Stage B: 거의-H/V 스냅
+    - 남은 D 선분의 각도 계산 (0~90도)
+    - angle <= 20도 → H: y1 = y2 = round(avg)
+    - angle >= 70도 → V: x1 = x2 = round(avg)
+    - 20도 < angle < 70도 → 실제 경사벽으로 보존
+
+  파라미터:
+    - DIAG_MIN_LENGTH_MM = 300
+    - DIAG_SNAP_ANGLE_DEG = 20
+
+
+### Step 6: 공선 선분 병합 (Collinear Merge)
+
+  알고리즘:
+    1) H/V/D 분리 (D는 그대로 통과)
+    2) 축 그룹화:
+       - H 선분: y좌표 순 정렬, |y차이| <= 20mm이면 같은 그룹
+       - V 선분: x좌표 순 정렬, |x차이| <= 20mm이면 같은 그룹
+       - 그룹 축 값은 이동 평균 (멤버 추가 시 재계산)
+    3) 1D 인터벌 병합 (각 그룹 내):
+       - 선분을 범위 인터벌로 변환 [min, max]
+       - 시작점 기준 정렬
+       - 다음 시작 <= 현재 끝 + 50mm → 병합
+       - 병합된 축 좌표 = 그룹 평균 (반올림)
+
+  파라미터:
+    - COLLINEAR_AXIS_TOL_MM = 20
+    - COLLINEAR_GAP_TOL_MM = 50
+
+  설계 근거:
+    같은 벽이 여러 조각으로 검출되는 문제를 해결한다.
+    축 허용 오차 20mm은 래스터 해상도 + 스케일 오차를 감안한 값이다.
+
+
+### Step 7: 구조 그리드 스냅
+
+  알고리즘:
+    1) 그리드 라인 로드 (수동 또는 자동 감지)
+    2) 각 선분의 4개 좌표에 대해 독립적으로:
+       - 가장 가까운 그리드 라인과의 거리 계산
+       - 거리 <= 100mm → 그리드 값으로 스냅
+       - 거리 > 100mm → 원래 값 유지
+    3) 스냅 후 길이 재계산, 방향 재분류
+    4) 길이 < 1mm이 된 선분 제거
+
+  파라미터:
+    - GRID_SNAP_TOL_MM = 100
+
+  설계 근거:
+    건축 도면의 벽은 구조 그리드(기둥 라인)에 정렬된다.
+    캘리브레이션 오차로 수십mm 벗어난 좌표를 그리드에 정렬한다.
+
+
+### Step 7.5: 벽체 연결 (Wall Connection)
+
+  목적: Revit BIM 호환을 위해 벽체 끝점을 연결한다.
+
+  Stage A: H/V 정밀 직선화 (5도)
+    - 모든 선분(H/V/D)에 대해 실제 각도 계산
+    - angle <= 5도 → y1 = y2 = round(avg), orientation = H
+    - angle >= 85도 → x1 = x2 = round(avg), orientation = V
+    - 그 외 → 유지
+
+  Stage B: T-junction 연결
+    - H 선분 끝점 근처에 V 선분이 있고:
+      V의 x가 H의 x범위 +/- 50mm 이내이고
+      V의 끝점이 H의 y에서 200mm 이내이면:
+      → V의 해당 끝점을 H의 y로 연장
+    - V→H도 대칭 로직
+
+  Stage C: L-junction 연결
+    - H의 끝점과 V의 끝점 사이 거리 <= 200mm이면:
+      → 코너 포인트(V의 x, H의 y)에서 양쪽 끝점을 만남
+
+  Stage D: 공선 갭 연결
+    - 같은 축(+/- 50mm)의 H-H 또는 V-V 선분 쌍에서:
+      갭 <= 200mm이면 중간점에서 양쪽 끝점을 연결
+
+  파라미터:
+    - HV_STRAIGHTEN_ANGLE_DEG = 5
+    - ENDPOINT_CONNECT_TOL_MM = 200
+    - T_JUNCTION_PERP_TOL_MM = 50
+
+  설계 근거:
+    래스터→벡터 변환에서 벽 끝점이 정확히 닿지 않는 문제는
+    BIM에서 벽 조인트 실패를 유발한다. 4단계 연결 알고리즘으로
+    T자, L자, 공선 갭 패턴을 체계적으로 해결한다.
+
+
+### Step 8: 좌표 범위 검증 + 이상치 탐지
+
+  알고리즘:
+    1) 짧은 선분 제거: 길이 < 50mm → 노이즈
+    2) 바운딩 박스 계산 + 구조 치수 대비 커버리지
+    3) 이상치 판정 경계:
+       - 구조 치수 있으면: [-500, width+500] x [-500, height+500]
+       - 없으면: 검출 범위 +/- 10%
+    4) 양쪽 끝점이 모두 경계 내 → in_bounds, 아니면 → outlier
+
+  파라미터:
+    - MIN_WALL_LENGTH_MM = 50
+    - OUTLIER_MARGIN_MM = 500
+
+
+### Step 9: 벽체 통계 분석 (mm)
+
+  - in_bounds 선분 대상
+  - 길이 분포: min, max, mean, median, 총 길이(m)
+  - 방향별 통계: H/V/D 개수, 비율, 평균 길이
+  - 히스토그램 (빈: 0-50-100-200-500-1000-2000-5000-10000 mm)
+
+
+### Step 10: MagnoLevelData v3.0 내보내기
+
+  출력 형식:
+    {
+      metaData: { fileType: "Magno_Level_Data", version: "3.0" },
+      levelSettings: {
+        levelName: "1F",
+        levelHeight: 2400,    // 벽 높이 (mm)
+        wallThickness: 200    // 벽 두께 (mm, 전역)
+      },
+      elements: {
+        walls: [
+          {
+            id: "w_1",
+            geometry: {
+              startPoint: { x: 0, y: 5000, z: 0.0 },
+              endPoint:   { x: 6000, y: 5000, z: 0.0 }
+            }
+          }
+        ],
+        doors: [],
+        floors: [],
+        verticalConnections: []
+      }
+    }
+
+  좌표 매핑: mm_x → x, mm_y → y, z = 0.0 (층 상대 높이)
+
+  파라미터:
+    - DEFAULT_WALL_HEIGHT = 2400 mm
+    - DEFAULT_WALL_THICKNESS = 200 mm
+
+
+---
+
+## 6. 보조 모듈: Boundary Inference (Optional)
+
+입력: 원본 도면 이미지
+출력: 개선된 벽체 마스크 PNG (Stage 1 입력으로 사용)
+
+### 모델
+
+  아키텍처: DeepLabV3+ (Chen et al., 2018)
+  백본: ResNet-101
+  멀티태스크 헤드:
+    - Segmentation Head: 3클래스 (배경/벽/문)
+    - Edge Head: 경계 확률 (0~1)
+    - Distance Head: 부호 거리 (-1~+1)
+  체크포인트: boundary_best.pth
+
+### 추론 파이프라인
+
+  1) 이미지 로드 + max 2048px 리사이즈
+  2) ImageNet 정규화 (mean=[0.485,0.456,0.406], std=[0.229,0.224,0.225])
+  3) 모델 추론 → seg_prob, edge_pred, dist_pred
+  4) 벽 마스크 추출: seg_label == 1 (wall class)
+  5) 후처리:
+     - Edge-guided refinement: edge > 0.5인 영역에서 벽 경계 보강
+     - Distance-guided thresholding: dist > 0.05인 영역으로 벽 제한
+     - 모폴로지 정리: erode + dilate + Gaussian blur
+     - 소형 요소 제거: 200px 미만 제거
+  6) STR 해상도(4960x3488)로 업스케일
+
+### 마스크 퓨전
+
+  4가지 모드:
+    - union: STR | Boundary (합집합) — 양쪽 강점 결합
+    - intersection: STR & Boundary (교집합) — 높은 확신만
+    - boundary: Boundary 모델만
+    - str: STR 마스크만
+
+  퓨전 후 모폴로지 정리:
+    - 3x3 open → 5x5 close
+    - 소형 요소 500px 미만 제거
+
+
+---
+
+## 7. 전체 파라미터 일람표
+
+### Stage 1 (중심선 추출)
+  MIN_COMPONENT_RATIO        = 0.001    소형 요소 비율 (0.1%)
+  MIN_COMPONENT_AREA_FLOOR   = 200 px   소형 요소 최소 면적
+  MIN_WALL_HALF_THICKNESS    = 3 px     거리 변환 최소 반두께
+  CLOSING_KERNEL_SIZE        = 5        닫힘 커널 크기
+  OPENING_KERNEL_SIZE        = 3        열림 커널 크기
+  MAX_VOID_AREA              = 200 px   공극 채우기 최대 면적
+  MAX_SPUR_LENGTH            = 20 px    가지치기 최대 길이
+  JUNCTION_REFINE_RADIUS     = 3 px     교차점 정리 반경
+
+### Stage 2 (벡터화)
+  JUNCTION_CLUSTER_RADIUS    = 2 px     교차점 클러스터 반경
+  DP_EPSILON                 = 2.0 px   Douglas-Peucker 허용 오차
+  LSD_MIN_LENGTH             = 30.0 px  LSD 최소 직선 길이
+  HV_SNAP_ANGLE_DEG          = 3.0 도   H/V 스냅 각도
+  JUNCTION_DIAG_MAX_LENGTH   = 15.0 px  교차점 대각선 최대 길이
+  COLLINEAR_DIST_TOL         = 2.0 px   공선 수직 거리 허용 오차
+  COLLINEAR_GAP_TOL          = 15.0 px  공선 갭 허용 오차
+  MIN_SEGMENT_LENGTH         = 5.0 px   최소 선분 길이
+  T_JUNCTION_GAP_TOL         = 10.0 px  T-교차점 연장 허용 거리
+  ENDPOINT_SNAP_DIST         = 5.0 px   끝점 스냅 거리
+
+### Stage 3+4 (좌표 변환)
+  DEFAULT_SCALE_MM_PER_PX    = 8.6      자동 캘리브 기본 스케일
+  AUTO_GRID_CLUSTER_TOL_MM   = 200 mm   그리드 클러스터링 허용 오차
+  DEFAULT_ROUND_TO           = 1 mm     반올림 단위
+  DEDUP_TOL_MM               = 2 mm     중복 제거 허용 오차
+  DIAG_MIN_LENGTH_MM         = 300 mm   짧은 대각선 제거 기준
+  DIAG_SNAP_ANGLE_DEG        = 20 도    대각선 H/V 스냅 각도
+  COLLINEAR_AXIS_TOL_MM      = 20 mm    공선 축 허용 오차
+  COLLINEAR_GAP_TOL_MM       = 50 mm    공선 갭 허용 오차
+  GRID_SNAP_TOL_MM           = 100 mm   그리드 스냅 거리
+  HV_STRAIGHTEN_ANGLE_DEG    = 5 도     벽 연결 직선화 각도
+  ENDPOINT_CONNECT_TOL_MM    = 200 mm   끝점 연결 허용 거리
+  T_JUNCTION_PERP_TOL_MM     = 50 mm    T-junction 수직 허용 오차
+  MIN_WALL_LENGTH_MM         = 50 mm    최소 벽체 길이
+  OUTLIER_MARGIN_MM          = 500 mm   이상치 판정 마진
+  DEFAULT_WALL_HEIGHT        = 2400 mm  기본 벽 높이
+  DEFAULT_WALL_THICKNESS     = 200 mm   기본 벽 두께
+
+
+---
+
+## 8. 참고 문헌
+
+[1] Zhang, T.Y. & Suen, C.Y. (1984).
+    "A fast parallel algorithm for thinning digital patterns."
+    Communications of the ACM, 27(3), 236-239.
+
+[2] Ramer, U. (1972).
+    "An iterative procedure for the polygonal approximation of plane curves."
+    Computer Graphics and Image Processing, 1(3), 244-256.
+
+[3] Douglas, D.H. & Peucker, T.K. (1973).
+    "Algorithms for the reduction of the number of points required to
+    represent a digitized line or its caricature."
+    Cartographica, 10(2), 112-122.
+
+[4] Grompone von Gioi, R., Jakubowicz, J., Morel, J.M., & Randall, G. (2010).
+    "LSD: A fast line segment detector with a false detection control."
+    IEEE Transactions on Pattern Analysis and Machine Intelligence, 32(4), 722-732.
+
+[5] Suzuki, S. & Abe, K. (1985).
+    "Topological structural analysis of digitized binary images by border following."
+    Computer Vision, Graphics, and Image Processing, 30(1), 32-46.
+
+[6] Chen, L.C., Zhu, Y., Papandreou, G., Schroff, F., & Adam, H. (2018).
+    "Encoder-Decoder with Atrous Separable Convolution for Semantic Image Segmentation."
+    Proceedings of the European Conference on Computer Vision (ECCV).
+
+
+---
+
+문서 생성일: 2026-02-22
+프로젝트: GB1 Pipeline (Magno_ver1)

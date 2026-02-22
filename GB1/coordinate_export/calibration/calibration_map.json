@@ -1,0 +1,14 @@
+{
+  "description": "이미지별 캘리브레이션 매핑. 등록된 이미지는 수동 캘리브레이션, 미등록 이미지는 자동 캘리브레이션(bbox 기반) 적용.",
+  "default_scale_mm_per_px": 8.6,
+  "images": {
+    "digeut_plan_floor1_STR_Result": {
+      "calibration_file": "digeut_1F_calibration.json",
+      "note": "digeut 건물 1층 - contour 프로젝트에서 수동 캘리브레이션 생성"
+    },
+    "digeut_plan_floor2_STR_Result": {
+      "calibration_file": "digeut_1F_calibration.json",
+      "note": "digeut 건물 2층 - 1층과 동일 스케일/원점 (동일 건물)"
+    }
+  }
+}

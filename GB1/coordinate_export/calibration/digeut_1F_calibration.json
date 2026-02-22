@@ -1,0 +1,107 @@
+{
+  "calibration": {
+    "origin_px": {
+      "x": 1940,
+      "y": 2302
+    },
+    "scale": {
+      "mm_per_pixel_x": 8.9399,
+      "mm_per_pixel_y": 8.2754
+    },
+    "structural_dimensions": {
+      "width_mm": 18300.0,
+      "height_mm": 11900.0
+    },
+    "reference_extent_px": {
+      "width_px": 2047,
+      "height_px": 1438
+    },
+    "contour_extent_px": {
+      "min_x": 1904,
+      "max_x": 3991,
+      "min_y": 952,
+      "max_y": 2295,
+      "width_px": 2087,
+      "height_px": 1343
+    },
+    "coordinate_system": {
+      "origin_description": "Bottom-left corner of structural grid",
+      "x_direction": "left to right",
+      "y_direction": "bottom to top (inverted from image Y)",
+      "conversion_formula": {
+        "mm_x": "(pixel_x - origin_px.x) * scale.mm_per_pixel_x",
+        "mm_y": "(origin_px.y - pixel_y) * scale.mm_per_pixel_y"
+      }
+    },
+    "reference_points": {
+      "p1_bottom_left_px": {
+        "x": 1940,
+        "y": 2302
+      },
+      "p2_top_right_px": {
+        "x": 3987,
+        "y": 864
+      }
+    },
+    "grid_x_mm": [
+      0.0,
+      6000.0,
+      8400.0,
+      14100.0,
+      18300.0
+    ],
+    "grid_y_mm": [
+      0.0,
+      2000.0,
+      5600.0,
+      10400.0,
+      11900.0
+    ]
+  },
+  "validation": {
+    "scale_discrepancy_percent": 7.72,
+    "scale_discrepancy_ok": false,
+    "grid_x_sum_mm": 18300.0,
+    "grid_x_matches_width": true,
+    "grid_y_sum_mm": 11900.0,
+    "grid_y_matches_height": true
+  },
+  "_metadata": {
+    "tool": "calibrate.py",
+    "version": "2.0.0",
+    "mode": "manual",
+    "generated_at": "2026-02-11T15:08:57.295094",
+    "source_contour_json": "digeut_1F_STR_wall_contours.json",
+    "image_size": {
+      "height": 3488,
+      "width": 4960
+    },
+    "building": "digeut",
+    "floor": "digeut_1F",
+    "user_inputs": {
+      "mode": "manual",
+      "width_mm": 18300.0,
+      "height_mm": 11900.0,
+      "p1_bottom_left_px": [
+        1940,
+        2302
+      ],
+      "p2_top_right_px": [
+        3987,
+        864
+      ],
+      "grid_x_segments": [
+        6000.0,
+        2400.0,
+        5700.0,
+        4200.0
+      ],
+      "grid_y_segments": [
+        2000.0,
+        3600.0,
+        4800.0,
+        1500.0
+      ]
+    }
+  }
+}
